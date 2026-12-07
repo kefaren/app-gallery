@@ -1,0 +1,1 @@
+Extract my-stack-gallery into your vault’s .obsidian/plugins/ folder. Reload Obsidian and enable My Stack Gallery under Settings → Community plugins. Choose your notes folder in the plugin settings and run My Stack Gallery: Open gallery from the command palette.
