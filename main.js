@@ -1,5 +1,5 @@
 "use strict";
-const { Plugin, ItemView, PluginSettingTab, Setting, TFile, TFolder, normalizePath, setIcon, getIcon, Notice } = require("obsidian");
+const { Plugin, Modal, parseLinktext, ItemView, PluginSettingTab, Setting, TFile, TFolder, normalizePath, setIcon, getIcon, Notice } = require("obsidian");
 
 const VIEW = "my-stack-gallery-view";
 const DEFAULTS = { folder: "everything", recursive: true, iconSize: 76, alwaysLabels: false };
@@ -256,6 +256,18 @@ class GalleryView extends ItemView {
     root.ownerDocument.addEventListener("pointerdown", this.outsideFilter);
     controls.addEventListener("keydown", this.filterEscape);
     this.filterControls = controls;
+    const addButton = header.createEl("button", { cls: "msg-filter-button", text: "New app",
+      attr: { type: "button", title: "Create an app note from the template" } });
+    addButton.addEventListener("click", async () => {
+      addButton.disabled = true;
+      try {
+        await this.createAppNote();
+      } catch (error) {
+        new Notice(error.message || "Could not create the app note.");
+      } finally {
+        addButton.disabled = false;
+      }
+    });
     this.modeButton = header.createEl("button", { cls: "msg-filter-button msg-mode-button",
       attr: { type: "button", "aria-label": "Toggle graph view", "aria-pressed": "false", title: "Show graph" } });
     this.modeIcon = this.modeButton.createSpan({ cls: "msg-filter-icon" });
@@ -316,6 +328,23 @@ class GalleryView extends ItemView {
     this.contentEl.removeClass("msg-view");
   }
 
+  async createAppNote() {
+    const vault = this.app.vault;
+    const folder = folderPath(this.plugin.settings.folder);
+    if (folder && !(vault.getAbstractFileByPath(folder) instanceof TFolder)) {
+      throw new Error("Choose a valid source folder in My Stack Gallery settings.");
+    }
+    const templatePath = "_vault/templates/+ new item.md";
+    const template = vault.getAbstractFileByPath(templatePath);
+    if (!(template instanceof TFile)) throw new Error("Missing app template: " + templatePath);
+    const content = await vault.read(template);
+    const prefix = (folder ? folder + "/" : "") + "Untitled app";
+    let path = prefix + ".md";
+    let suffix = 2;
+    while (vault.getAbstractFileByPath(path)) path = prefix + " " + suffix++ + ".md";
+    const file = await vault.create(path, content);
+    await this.app.workspace.getLeaf("tab").openFile(file, { active: true });
+  }
   toggleFilters(open) {
     if (!this.filterPanel) return;
     this.filterPanel.hidden = !open;
@@ -644,6 +673,61 @@ class GalleryView extends ItemView {
   }
 }
 
+function isKit(file) {
+  return file instanceof TFile && file.extension === "md" && file.path.startsWith("kits/");
+}
+
+function kitMentions(app, kit, file) {
+  const cache = app.metadataCache.getFileCache(kit);
+  return [...(cache?.links || []), ...(cache?.embeds || []), ...(cache?.frontmatterLinks || [])]
+    .some(ref => {
+      const path = parseLinktext(ref.link).path.trim();
+      return path && app.metadataCache.getFirstLinkpathDest(path, kit.path)?.path === file.path;
+    });
+}
+
+class KitPicker extends Modal {
+  constructor(plugin, file) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.file = file;
+  }
+  onOpen() {
+    this.setTitle("Add " + this.file.basename + " to kits");
+    const kits = this.plugin.kitFiles();
+    if (!kits.length) this.contentEl.createEl("p", { text: "Create a note in the kits folder to start a kit." });
+    for (const kit of kits) {
+      const row = this.contentEl.createEl("p");
+      const button = row.createEl("button", { text: kit.path.slice(5, -3) });
+      const markAdded = () => {
+        button.disabled = true;
+        button.textContent = "✓ " + kit.path.slice(5, -3);
+      };
+      if (kitMentions(this.app, kit, this.file)) markAdded();
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          if (!isKit(kit) || this.app.vault.getAbstractFileByPath(this.file.path) !== this.file)
+            throw new Error("The kit or app has moved. Reopen the picker.");
+          const link = this.app.fileManager.generateMarkdownLink(this.file, kit.path);
+          const line = "- " + link;
+          await this.app.vault.process(kit, body => {
+            if (kitMentions(this.app, kit, this.file) || body.split(/\r?\n/).includes(line)) return body;
+            const newline = body.includes("\r\n") ? "\r\n" : "\n";
+            return body + (body && !body.endsWith("\n") ? newline : "") + line + newline;
+          });
+          markAdded();
+        } catch (error) {
+          button.disabled = false;
+          new Notice(error.message || "Could not add this app.");
+        }
+      };
+    }
+    this.contentEl.createEl("button", { text: "Done" }).onclick = () => this.close();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 class GallerySettings extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
   display() {
@@ -684,9 +768,32 @@ module.exports = class MyStackGallery extends Plugin {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = setTimeout(() => this.refreshViews(), 100);
     };
+    this.app.workspace.onLayoutReady(schedule);
+    for (const event of ["file-open", "layout-change"]) this.registerEvent(this.app.workspace.on(event, schedule));
     for (const event of ["create", "delete", "rename", "modify"]) this.registerEvent(this.app.vault.on(event, schedule));
     this.registerEvent(this.app.metadataCache.on("changed", schedule));
     this.registerEvent(this.app.metadataCache.on("resolved", schedule));
+  }
+  kitFiles() {
+    return this.app.vault.getMarkdownFiles().filter(isKit).sort((a, b) => a.path.localeCompare(b.path));
+  }
+  refreshKitFields() {
+    const kits = this.kitFiles();
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+      const host = view.contentEl;
+      if (!host) continue;
+      const field = host.querySelector(":scope > .msg-kit-field");
+      const file = view.file;
+      if (!file || isKit(file) || !inFolder(file, this.settings.folder, this.settings.recursive)) {
+        field?.remove();
+        continue;
+      }
+      const names = kits.filter(kit => kitMentions(this.app, kit, file)).map(kit => kit.path.slice(5, -3));
+      const button = field || host.createEl("button", { cls: "msg-kit-field", attr: { type: "button" } });
+      if (!field) host.prepend(button);
+      button.textContent = "Kits · " + (names.join(", ") || "Add to kit…");
+      button.onclick = () => new KitPicker(this, file).open();
+    }
   }
   async openGallery(mode) {
     const existing = this.app.workspace.getLeavesOfType(VIEW)[0];
@@ -696,6 +803,7 @@ module.exports = class MyStackGallery extends Plugin {
     if (mode && leaf.view instanceof GalleryView) leaf.view.setMode(mode);
   }
   refreshViews() {
+    this.refreshKitFields();
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) {
       if (leaf.view instanceof GalleryView) leaf.view.renderGrid();
     }
@@ -704,5 +812,9 @@ module.exports = class MyStackGallery extends Plugin {
     await this.saveData(this.settings);
     this.refreshViews();
   }
-  onunload() { clearTimeout(this.refreshTimer); }
+  onunload() {
+    clearTimeout(this.refreshTimer);
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown"))
+      view.contentEl?.querySelector(":scope > .msg-kit-field")?.remove();
+  }
 };
